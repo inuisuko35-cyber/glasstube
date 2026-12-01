@@ -219,3 +219,50 @@ pub fn fmt_views(n: u64) -> String {
         _ => format!("{:.1}億回", n as f64 / 100_000_000.0).replace(".0億", "億"),
     }
 }
+
+/// ログイン中のアカウントのフィード（":ytrec"=おすすめ / ":ytsubs"=登録チャンネル）を yt-dlp で取る
+pub async fn account_feed(feed: &'static str, cookies: std::path::PathBuf) -> Result<Vec<Video>> {
+    let ytdlp = crate::player::ytdlp_path().context("yt-dlp が見つかりません（mpv フォルダに yt-dlp.exe を置いてください）")?;
+    let mut c = tokio::process::Command::new(ytdlp);
+    c.arg("--cookies")
+        .arg(&cookies)
+        .arg("--flat-playlist")
+        .arg("-J")
+        .arg("--playlist-end")
+        .arg("60")
+        .arg(feed)
+        .env("PATH", crate::player::tools_env_path())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000);
+    let out = c.output().await?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("取得に失敗しました");
+        anyhow::bail!("{line}（ログインが切れているかもしれません。cookies.txt を入れ直してください）");
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let mut vids = Vec::new();
+    for e in v["entries"].as_array().into_iter().flatten() {
+        let Some(id) = e["id"].as_str() else { continue };
+        if id.len() != 11 {
+            continue;
+        }
+        let url = e["url"].as_str().unwrap_or("");
+        vids.push(Video {
+            id: id.to_string(),
+            title: e["title"].as_str().unwrap_or("").to_string(),
+            channel: e["channel"].as_str().or(e["uploader"].as_str()).unwrap_or("").to_string(),
+            channel_id: e["channel_id"].as_str().map(String::from),
+            thumb: Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")),
+            duration: e["duration"].as_f64().map(|d| d as u32),
+            when: None,
+            views: e["view_count"].as_u64(),
+            is_live: e["live_status"].as_str() == Some("is_live"),
+            is_short: url.contains("/shorts/"),
+            ts: 0,
+        });
+    }
+    Ok(vids)
+}

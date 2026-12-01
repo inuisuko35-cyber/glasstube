@@ -19,7 +19,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
-      - name: Download mpv (generic x86_64, no AVX2 needed) and yt-dlp
+      - name: Download mpv (generic x86_64, no AVX2 needed), yt-dlp and deno
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -29,6 +29,9 @@ jobs:
           $a = Get-ChildItem dl -Filter "mpv-x86_64-2*.7z" | Where-Object { $_.Name -notmatch "v3" } | Select-Object -First 1
           7z x $a.FullName -ostage/mpv -y | Out-Null
           gh release download -R yt-dlp/yt-dlp -p "yt-dlp.exe" -D stage/mpv --clobber
+          # yt-dlp が YouTube の暗号を解くのに使う JavaScript 実行環境
+          gh release download -R denoland/deno -p "deno-x86_64-pc-windows-msvc.zip" -D dl --clobber
+          Expand-Archive dl/deno-x86_64-pc-windows-msvc.zip -DestinationPath stage/mpv -Force
       - name: Package
         shell: pwsh
         run: |

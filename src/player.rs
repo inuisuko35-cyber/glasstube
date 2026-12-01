@@ -10,8 +10,10 @@ fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(PathBuf::from)
 }
 
-pub fn mpv_path() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "mpv.exe" } else { "mpv" };
+/// 同梱ツール（mpv / yt-dlp / deno）を exe の隣か mpv フォルダか PATH から探す
+pub fn tool_path(base: &str) -> Option<PathBuf> {
+    let name = if cfg!(windows) { format!("{base}.exe") } else { base.to_string() };
+    let name = name.as_str();
     if let Some(d) = exe_dir() {
         for p in [d.join(name), d.join("mpv").join(name)] {
             if p.exists() {
@@ -21,6 +23,33 @@ pub fn mpv_path() -> Option<PathBuf> {
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.exists())
+}
+
+pub fn mpv_path() -> Option<PathBuf> {
+    tool_path("mpv")
+}
+
+pub fn ytdlp_path() -> Option<PathBuf> {
+    tool_path("yt-dlp")
+}
+
+/// yt-dlp が deno（YouTubeの暗号解き用）を見つけられるよう、同梱フォルダを PATH の先頭に足す
+pub fn tools_env_path() -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(d) = exe_dir() {
+        dirs.push(d.join("mpv"));
+        dirs.push(d);
+    }
+    if let Some(p) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&p));
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+/// ログイン用 cookies.txt（あればログイン中）
+pub fn cookies_path() -> Option<PathBuf> {
+    let p = crate::store::data_dir().join("cookies.txt");
+    p.exists().then_some(p)
 }
 
 fn base(mpv: &PathBuf, title: &str, audio_only: bool) -> Command {
@@ -36,6 +65,7 @@ fn base(mpv: &PathBuf, title: &str, audio_only: bool) -> Command {
         .arg("--demuxer-max-bytes=64MiB")
         .arg(format!("--title={title}"))
         .arg("--osc=yes")
+        .env("PATH", tools_env_path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -74,6 +104,11 @@ pub fn play_watch_urls(ids: &[String], title: &str, max_h: u32, audio_only: bool
     if ids.len() > 1 {
         // 2本目以降はタイトルを動画ごとに出す
         c.arg("--title=${media-title}");
+    }
+    if let Some(ck) = cookies_path() {
+        // ログイン中：アカウントで再生し、視聴履歴にも残す（おすすめが育つ）
+        c.arg(format!("--ytdl-raw-options-append=cookies={}", ck.display()));
+        c.arg("--ytdl-raw-options-append=mark-watched=");
     }
     for id in ids {
         c.arg(format!("https://www.youtube.com/watch?v={id}"));

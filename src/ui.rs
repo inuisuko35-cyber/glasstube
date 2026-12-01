@@ -23,6 +23,10 @@ enum Page {
     Channel { id: String, name: String },
     Subs,
     Settings,
+    /// ログイン中：アカウントのおすすめ
+    Recommended,
+    /// ログイン中：アカウントの登録チャンネル新着
+    AccountSubs,
 }
 
 pub struct App {
@@ -77,7 +81,7 @@ impl App {
         self.videos.clear();
         self.channels.clear();
         self.status = None;
-        self.loading = matches!(self.page, Page::Home | Page::Search(_) | Page::Channel { .. });
+        self.loading = matches!(self.page, Page::Home | Page::Search(_) | Page::Channel { .. } | Page::Recommended | Page::AccountSubs);
         if matches!(self.page, Page::Home) && self.store.subs.is_empty() {
             self.loading = false;
             self.status = Some("まだ登録チャンネルがありません。検索してチャンネルを開き「登録」を押すと、ここに新着が並びます。".into());
@@ -144,8 +148,71 @@ impl App {
                 })
                 .detach();
             }
+            Page::Recommended | Page::AccountSubs => {
+                let Some(ck) = crate::player::cookies_path() else {
+                    self.loading = false;
+                    self.status = Some("ログインしていません（設定から cookies.txt を読み込んでください）".into());
+                    cx.notify();
+                    return;
+                };
+                let feed = if matches!(self.page, Page::Recommended) { ":ytrec" } else { ":ytsubs" };
+                let task = yt::run(yt::account_feed(feed, ck));
+                cx.spawn(async move |this, cx| {
+                    let r = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.seq != seq { return; }
+                        this.loading = false;
+                        match r {
+                            Ok(v) => this.videos = v,
+                            Err(e) => this.status = Some(format!("{e}")),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             _ => {}
         }
+    }
+
+    fn pick_cookies(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("cookies.txt を選ぶ".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(src) = paths.into_iter().next() else { return };
+            let msg = match std::fs::read_to_string(&src) {
+                Ok(t) if t.contains("youtube.com") => {
+                    let _ = std::fs::create_dir_all(crate::store::data_dir());
+                    match std::fs::write(crate::store::data_dir().join("cookies.txt"), t) {
+                        Ok(()) => "ログインしました。元の cookies.txt は消しておくと安全です。".to_string(),
+                        Err(e) => format!("保存できませんでした：{e}"),
+                    }
+                }
+                Ok(_) => "YouTube の cookie が入っていないファイルです。".to_string(),
+                Err(e) => format!("読めませんでした：{e}"),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.status = Some(msg);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn logout(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = crate::player::cookies_path() {
+            let _ = std::fs::remove_file(p);
+        }
+        self.status = Some("ログアウトしました（このPCから cookie を消しました）".into());
+        if matches!(self.page, Page::Recommended | Page::AccountSubs) {
+            self.page = Page::Home;
+        }
+        cx.notify();
     }
 
     fn play(&mut self, v: &Video, cx: &mut Context<Self>) {
@@ -168,6 +235,14 @@ impl App {
         };
         self.status = Some(format!("再生準備中：{title}"));
         cx.notify();
+        if crate::player::cookies_path().is_some() {
+            // ログイン中はアカウントで再生（視聴履歴に残っておすすめが育つ）
+            let q = if queue.is_empty() { vec![id.clone()] } else { queue };
+            let res = crate::player::play_watch_urls(&q, &title, max_h, audio_only);
+            self.status = res.err().map(|e| format!("{e}"));
+            cx.notify();
+            return;
+        }
         if queue.len() > 1 {
             let res = crate::player::play_watch_urls(&queue, &title, max_h, audio_only);
             self.status = res.err().map(|e| format!("{e}"));
@@ -260,6 +335,12 @@ impl App {
             .border_r_1()
             .border_color(rgb(LINE))
             .child(div().px_3().py_2().mb_2().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(ACCENT)).child("glasstube"))
+            .when(crate::player::cookies_path().is_some(), |d| {
+                let rec = matches!(self.page, Page::Recommended);
+                let asubs = matches!(self.page, Page::AccountSubs);
+                d.child(self.nav_item("nav-rec", "おすすめ（アカウント）", rec, Page::Recommended, cx))
+                    .child(self.nav_item("nav-asubs", "登録の新着（アカウント）", asubs, Page::AccountSubs, cx))
+            })
             .child(self.nav_item("nav-home", "ホーム（新着）", home, Page::Home, cx))
             .child(self.nav_item("nav-subs", "登録チャンネル", subs, Page::Subs, cx))
             .child(self.nav_item("nav-set", "設定", set, Page::Settings, cx))
@@ -274,6 +355,8 @@ impl App {
             Page::Channel { name, .. } => name.clone().into(),
             Page::Subs => "登録チャンネル".into(),
             Page::Settings => "設定".into(),
+            Page::Recommended => "おすすめ".into(),
+            Page::AccountSubs => "登録チャンネルの新着（アカウント）".into(),
         };
         let sub_btn = if let Page::Channel { id, name } = &self.page {
             let is = self.store.is_sub(id);
@@ -492,7 +575,45 @@ impl App {
                         None => "見つかりません。glasstube.exe と同じフォルダに mpv.exe を置いてください。".into(),
                     })),
             )
+            .child(self.login_section(cx))
             .child(div().text_sm().text_color(rgb(SUB)).child(format!("データの保存場所：{}", crate::store::data_dir().display())))
+    }
+}
+
+impl App {
+    fn login_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let logged = crate::player::cookies_path().is_some();
+        let btn = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .border_1()
+                .border_color(rgb(LINE))
+                .text_sm()
+                .hover(|s| s.bg(rgb(CARD_HOVER)))
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child("ログイン（サブアカウント専用）")
+            .child(div().text_sm().text_color(rgb(SUB)).child(if logged {
+                "ログイン中。おすすめと、アカウントの登録チャンネルの新着が左に出ます。再生はアカウントの視聴履歴に残ります。"
+            } else {
+                "1) シークレットウィンドウでサブアカウントにログイン  2) 拡張機能「Get cookies.txt LOCALLY」で youtube.com の cookies.txt を書き出す  3) すぐシークレットウィンドウを閉じる  4) 下のボタンで読み込む"
+            }))
+            .child(div().text_xs().text_color(rgb(0xffb070)).child("メインのアカウントは使わないでください（止められる可能性があります）"))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(btn("ck-pick", if logged { "cookies.txt を入れ直す" } else { "cookies.txt を読み込む" }).on_click(cx.listener(|this, _, _, cx| this.pick_cookies(cx))))
+                    .when(logged, |d| d.child(btn("ck-out", "ログアウト").on_click(cx.listener(|this, _, _, cx| this.logout(cx))))),
+            )
     }
 }
 
