@@ -26,6 +26,12 @@ pub struct Store {
     /// ショート動画を一覧から隠す
     #[serde(default = "yes")]
     pub hide_shorts: bool,
+    /// 再生が終わったら一覧の次の動画へ進む
+    #[serde(default = "yes")]
+    pub autoplay: bool,
+    /// 映像を出さず音だけ再生（バックグラウンド再生・さらに軽い）
+    #[serde(default)]
+    pub audio_only: bool,
 }
 
 fn default_quality() -> u32 {
@@ -37,7 +43,7 @@ fn yes() -> bool {
 
 impl Default for Store {
     fn default() -> Self {
-        Self { subs: Vec::new(), max_height: default_quality(), hide_shorts: true }
+        Self { subs: Vec::new(), max_height: default_quality(), hide_shorts: true, autoplay: true, audio_only: false }
     }
 }
 

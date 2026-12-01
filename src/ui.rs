@@ -152,14 +152,42 @@ impl App {
         let id = v.id.clone();
         let title = v.title.clone();
         let max_h = self.store.max_height;
+        let audio_only = self.store.audio_only;
+        let hide_shorts = self.store.hide_shorts;
+        // 自動再生：一覧でこの動画の後ろに並んでいるもの（最大30本）を続けて流す
+        let queue: Vec<String> = if self.store.autoplay {
+            self.videos
+                .iter()
+                .skip_while(|x| x.id != id)
+                .filter(|x| !(hide_shorts && x.is_short) && !x.is_live)
+                .take(30)
+                .map(|x| x.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.status = Some(format!("再生準備中：{title}"));
         cx.notify();
+        if queue.len() > 1 {
+            let res = crate::player::play_watch_urls(&queue, &title, max_h, audio_only);
+            self.status = res.err().map(|e| format!("{e}"));
+            cx.notify();
+            return;
+        }
         let task = yt::run(yt::streams(id.clone(), max_h));
         cx.spawn(async move |this, cx| {
             let r = task.await;
             let res = match r {
-                Ok((video, audio, t)) => crate::player::play_streams(&video, audio.as_deref(), if t.is_empty() { &title } else { &t }),
-                Err(_) => crate::player::play_watch_url(&id, &title, max_h),
+                Ok((video, audio, t)) => {
+                    let t = if t.is_empty() { title.clone() } else { t };
+                    if audio_only {
+                        // 音声URLがあればそれだけ流す
+                        crate::player::play_streams(audio.as_deref().unwrap_or(&video), None, &t, true)
+                    } else {
+                        crate::player::play_streams(&video, audio.as_deref(), &t, false)
+                    }
+                }
+                Err(_) => crate::player::play_watch_urls(&[id.clone()], &title, max_h, audio_only),
             };
             let _ = this.update(cx, |this, cx| {
                 this.status = match res {
@@ -441,7 +469,6 @@ impl App {
                     })),
             );
         }
-        let hide = self.store.hide_shorts;
         let mpv = crate::player::mpv_path();
         div()
             .flex()
@@ -454,20 +481,9 @@ impl App {
                     .child("最大画質（低いほど軽い。学校PCなら480〜720p推奨）")
                     .child(row),
             )
-            .child(
-                div()
-                    .id("shorts")
-                    .flex()
-                    .gap_2()
-                    .cursor_pointer()
-                    .child(div().text_color(rgb(if hide { ACCENT } else { SUB })).child(if hide { "☑" } else { "☐" }))
-                    .child("ショート動画を一覧に出さない")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.store.hide_shorts = !this.store.hide_shorts;
-                        this.store.save();
-                        cx.notify();
-                    })),
-            )
+            .child(check("shorts", "ショート動画を一覧に出さない", self.store.hide_shorts, cx, |s| s.hide_shorts = !s.hide_shorts))
+            .child(check("autoplay", "自動再生（終わったら一覧の次の動画へ）", self.store.autoplay, cx, |s| s.autoplay = !s.autoplay))
+            .child(check("audio", "音だけ再生（バックグラウンド向け・いちばん軽い）", self.store.audio_only, cx, |s| s.audio_only = !s.audio_only))
             .child(
                 div().flex().flex_col().gap_1()
                     .child("再生プレイヤー（mpv）")
@@ -478,6 +494,27 @@ impl App {
             )
             .child(div().text_sm().text_color(rgb(SUB)).child(format!("データの保存場所：{}", crate::store::data_dir().display())))
     }
+}
+
+fn check(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    cx: &mut Context<App>,
+    flip: fn(&mut Store),
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .gap_2()
+        .cursor_pointer()
+        .child(div().text_color(rgb(if on { ACCENT } else { SUB })).child(if on { "☑" } else { "☐" }))
+        .child(label)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            flip(&mut this.store);
+            this.store.save();
+            cx.notify();
+        }))
 }
 
 fn avatar(url: Option<String>, size: f32) -> impl IntoElement {
