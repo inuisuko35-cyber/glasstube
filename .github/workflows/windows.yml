@@ -1,0 +1,41 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Download mpv (generic x86_64, no AVX2 needed) and yt-dlp
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force dl, stage/mpv | Out-Null
+          gh release download -R shinchiro/mpv-winbuild-cmake -p "mpv-x86_64-2*.7z" -D dl --clobber
+          $a = Get-ChildItem dl -Filter "mpv-x86_64-2*.7z" | Where-Object { $_.Name -notmatch "v3" } | Select-Object -First 1
+          7z x $a.FullName -ostage/mpv -y | Out-Null
+          gh release download -R yt-dlp/yt-dlp -p "yt-dlp.exe" -D stage/mpv --clobber
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item target/x86_64-pc-windows-msvc/release/glasstube.exe stage/
+          Copy-Item README.md stage/
+          Compress-Archive -Path stage/* -DestinationPath glasstube-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glasstube-windows
+          path: glasstube-windows.zip
